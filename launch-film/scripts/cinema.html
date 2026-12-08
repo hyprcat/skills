@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: #040507; }
+  canvas#gl { position: fixed; inset: 0; width: 1920px; height: 1080px; display: block; }
+</style>
+</head>
+<body>
+<canvas id="gl" width="1920" height="1080"></canvas>
+<script>
+const SERIF_FONT = `"New York", "Iowan Old Style", Georgia, "Times New Roman", serif`;
+const SANS_FONT = `-apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif`;
+
+let CFG = null;
+let GLYPH_PATHS = [];
+let WORD_PATHS = [];
+
+function buildLensDirtCanvas() {
+  const c = document.createElement("canvas");
+  c.width = 1024; c.height = 576;
+  const g = c.getContext("2d");
+  g.fillStyle = "#000000";
+  g.fillRect(0, 0, c.width, c.height);
+
+  let s = 271828;
+  const rand = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  g.globalCompositeOperation = "screen";
+
+  for (let i = 0; i < 42; i++) {
+    const x = rand() * 1024, y = rand() * 576;
+    const r = 8 + Math.pow(rand(), 2.5) * 34;
+    const a = 0.03 + rand() * 0.095;
+    const col = rand() > 0.45 ? "255,228,200" : "200,226,255";
+    const grad = g.createRadialGradient(x, y, r * 0.15, x, y, r);
+    grad.addColorStop(0, `rgba(${col},${a * 0.4})`);
+    grad.addColorStop(0.78, `rgba(${col},${a * 0.85})`);
+    grad.addColorStop(1, `rgba(${col},0)`);
+    g.fillStyle = grad;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+  for (let i = 0; i < 360; i++) {
+    const x = rand() * 1024, y = rand() * 576;
+    const r = 0.6 + Math.pow(rand(), 3.2) * 2.4;
+    const a = 0.06 + rand() * 0.22;
+    const grad = g.createRadialGradient(x, y, 0, x, y, r);
+    grad.addColorStop(0, `rgba(255,244,236,${a})`);
+    grad.addColorStop(1, "rgba(255,244,236,0)");
+    g.fillStyle = grad;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+  for (let i = 0; i < 14; i++) {
+    const x = rand() * 1024, y = rand() * 576;
+    const len = 10 + rand() * 34, ang = rand() * Math.PI * 2;
+    g.strokeStyle = `rgba(235,228,220,${0.04 + rand() * 0.07})`;
+    g.lineWidth = 0.6 + rand() * 0.9;
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(x + Math.cos(ang + 0.4) * len * 0.5, y + Math.sin(ang + 0.4) * len * 0.5,
+                       x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    g.stroke();
+  }
+  return c;
+}
+
+const typeCanvas = document.createElement("canvas");
+typeCanvas.width = 1920; typeCanvas.height = 1080;
+const tctx = typeCanvas.getContext("2d");
+
+function drawTrackedText(ctx, text, cx, cy, track) {
+  const chars = Array.from(text);
+  const widths = chars.map((ch) => ctx.measureText(ch).width);
+  const totalW = widths.reduce((a, b) => a + b, 0) + track * Math.max(0, chars.length - 1);
+  let x = cx - totalW / 2;
+  for (let i = 0; i < chars.length; i++) {
+    ctx.fillText(chars[i], x + widths[i] / 2, cy);
+    x += widths[i] + track;
+  }
+}
+
+function drawBrandMark(spec) {
+  const brand = CFG.brand || {};
+  const scale = spec.logoScale || 1.0;
+  const hasGlyph = GLYPH_PATHS.length > 0 && brand.glyph?.viewBox;
+  const hasWord = WORD_PATHS.length > 0 && brand.wordmark?.viewBox;
+  const glyphH = 88 * scale;
+  const wordH = 74 * scale;
+  const gap = (hasGlyph && (hasWord || brand.name)) ? 30 * scale : 0;
+
+  let glyphW = 0;
+  if (hasGlyph) {
+    const [, , gw, gh] = brand.glyph.viewBox;
+    glyphW = glyphH * (gw / gh);
+  }
+  let wordW = 0;
+  if (hasWord) {
+    const [, , ww, wh] = brand.wordmark.viewBox;
+    wordW = wordH * (ww / wh);
+  } else if (brand.name) {
+    tctx.font = `400 ${Math.round(86 * scale)}px ${SERIF_FONT}`;
+    wordW = tctx.measureText(brand.name).width;
+  }
+
+  const totalW = glyphW + gap + wordW;
+  const lx = 960 - totalW / 2;
+  const ly = spec.logoY || 500;
+
+  if (hasGlyph) {
+    const [gx, gy, , gh] = brand.glyph.viewBox;
+    tctx.save();
+    tctx.globalAlpha = spec.logoOp;
+    const gs = glyphH / gh;
+    tctx.translate(lx - gx * gs, ly - glyphH / 2 - gy * gs);
+    tctx.scale(gs, gs);
+    const rule = brand.glyph.fillRule || "nonzero";
+    for (const p of GLYPH_PATHS) tctx.fill(p, rule);
+    tctx.restore();
+  }
+  if (hasWord) {
+    const [wx, wy, , wh] = brand.wordmark.viewBox;
+    tctx.save();
+    tctx.globalAlpha = spec.logoOp;
+    const ws = wordH / wh;
+    tctx.translate(lx + glyphW + gap - wx * ws, ly - wordH / 2 - wy * ws + 2 * scale);
+    tctx.scale(ws, ws);
+    const rule = brand.wordmark.fillRule || "nonzero";
+    for (const p of WORD_PATHS) tctx.fill(p, rule);
+    tctx.restore();
+  } else if (brand.name) {
+    tctx.save();
+    tctx.globalAlpha = spec.logoOp;
+    tctx.font = `400 ${Math.round(86 * scale)}px ${SERIF_FONT}`;
+    tctx.fillText(brand.name, lx + glyphW + gap + wordW / 2, ly + 4 * scale);
+    tctx.restore();
+  }
+  return ly;
+}
+
+function drawCoda(ly, spec) {
+  const brand = CFG.brand || {};
+  const coda = CFG.finale?.coda || [];
+  const scale = spec.logoScale || 1.0;
+
+  if (brand.tagline && spec.tagOp > 0.005) {
+    tctx.save();
+    tctx.globalAlpha = spec.tagOp * 0.84;
+    tctx.font = `400 32px ${SERIF_FONT}`;
+    tctx.fillText(brand.tagline, 960, ly + 82 * scale + 12);
+    tctx.restore();
+  }
+  if (!coda.length || spec.codaOp <= 0.005) return;
+
+  const ruleY = ly + 138;
+  tctx.save();
+  tctx.globalAlpha = spec.codaOp * 0.34;
+  const rw = 260 * Math.min(1, spec.codaOp * 1.4);
+  tctx.fillRect(960 - rw / 2, ruleY, rw, 1.5);
+  tctx.restore();
+
+  for (let i = 0; i < coda.length; i++) {
+    const ln = coda[i];
+    const op = spec.lineOps[i] || 0;
+    if (op <= 0.005) continue;
+    tctx.save();
+    tctx.globalAlpha = op * (ln.accent ? 0.98 : 0.88);
+    const dy = ln.dy ?? (64 + i * 64 + (ln.accent ? 12 : 0));
+    const shift = (1 - Math.min(1, op)) * 16;
+    tctx.font = ln.accent ? `400 38px ${SERIF_FONT}` : `400 31px ${SANS_FONT}`;
+    drawTrackedText(tctx, ln.text, 960, ruleY + dy + shift, ln.accent ? 0.6 : 1.8);
+    tctx.restore();
+  }
+}
+
+let lastTypeKey = "";
+function drawTypeTexture(spec) {
+  const key = JSON.stringify(spec);
+  if (key === lastTypeKey) return false;
+  lastTypeKey = key;
+
+  tctx.clearRect(0, 0, 1920, 1080);
+  if (!spec.mode || spec.opacity <= 0.005) return true;
+
+  tctx.save();
+  tctx.fillStyle = "#FFFFFF";
+  tctx.strokeStyle = "#FFFFFF";
+  tctx.textAlign = "center";
+  tctx.textBaseline = "middle";
+
+  if (spec.mode === "phrase") {
+    tctx.globalAlpha = spec.opacity;
+    tctx.translate(960, spec.yPx || 530);
+    if (spec.scale && spec.scale !== 1) tctx.scale(spec.scale, spec.scale);
+    tctx.font = `400 ${spec.size}px ${SERIF_FONT}`;
+    drawTrackedText(tctx, spec.text, 0, 0, -spec.size * 0.018);
+  } else if (spec.mode === "finale") {
+    const ly = drawBrandMark(spec);
+    drawCoda(ly, spec);
+  }
+  tctx.restore();
+  return true;
+}
+
+const glCanvas = document.getElementById("gl");
+const gl = glCanvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
+const VS = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+let U = {};
+let videoTex, dirtTex, typeTex;
+
+function initGL(fragSrc) {
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fragSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const makeTex = (unit) => {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return t;
+  };
+  videoTex = makeTex(0); dirtTex = makeTex(1); typeTex = makeTex(2);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, dirtTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buildLensDirtCanvas());
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, typeTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, typeCanvas);
+
+  for (const k of [
+    "video","dirt","type","time","zoom","pan","pulse","flareAmt","flarePos",
+    "flareCol","leak","exposure","sat","fade","darkInk","horizonBloom","textActive","textCenterY",
+  ]) U[k] = gl.getUniformLocation(prog, "u_" + k);
+  gl.uniform1i(U.video, 0);
+  gl.uniform1i(U.dirt, 1);
+  gl.uniform1i(U.type, 2);
+}
+
+const frameCache = new Map();
+async function loadFrame(vid, idx) {
+  const maxN = (window.__MANIFEST || {})[vid] || 1;
+  let f = Math.round(idx);
+  if (f > maxN && maxN > 1) {
+    const cycle = (maxN - 1) * 2;
+    const m = (f - 1) % cycle;
+    f = m < maxN ? m + 1 : cycle - m + 1;
+  }
+  f = Math.max(1, Math.min(maxN, f));
+  const url = `/seq_${vid}/f_${String(f).padStart(4, "0")}.jpg`;
+  if (frameCache.has(url)) return frameCache.get(url);
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  if (frameCache.size > 16) frameCache.delete(frameCache.keys().next().value);
+  frameCache.set(url, img);
+  return img;
+}
+
+const easeOut = (x) => { x = Math.max(0, Math.min(1, x)); return 1 - Math.pow(1 - x, 3); };
+const easeInOut = (x) => { x = Math.max(0, Math.min(1, x)); return x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2; };
+function decayPulse(t, list, rate) {
+  let best = 0;
+  for (const c of list) {
+    const dt = t - c;
+    if (dt >= 0 && dt < 0.55) best = Math.max(best, Math.exp(-dt * rate));
+  }
+  return best;
+}
+
+window.__init = async function(config, manifest, fragSrc) {
+  CFG = config;
+  window.__MANIFEST = manifest;
+  GLYPH_PATHS = (CFG.brand?.glyph?.paths || []).map((d) => new Path2D(d));
+  WORD_PATHS = (CFG.brand?.wordmark?.paths || []).map((d) => new Path2D(d));
+  initGL(fragSrc);
+  await document.fonts.ready;
+  return CFG.shots.length;
+};
+
+function computeTypeSpec(t, fade) {
+  const finale = CFG.finale;
+  if (finale && t >= finale.start) {
+    const ft = t - finale.start;
+    const preDur = finale.prelude?.duration || 0;
+    if (finale.prelude && ft < preDur) {
+      const p = easeOut(ft / 0.65) * (ft > preDur - 0.45 ? (preDur - ft) / 0.45 : 1.0);
+      return { mode: "phrase", text: finale.prelude.text, size: finale.prelude.size || 48, opacity: p, yPx: 510, scale: 1.0 };
+    }
+    const at = ft - preDur;
+    const hasCoda = (finale.coda || []).length > 0;
+    const hold = finale.logoHold ?? 3.0;
+    const glideDur = finale.glideDuration ?? 1.4;
+    const glide = hasCoda ? easeInOut(Math.max(0, Math.min(1, (at - hold) / glideDur))) : 0;
+    const logoOp = easeOut(at / 0.75) * fade;
+    const logoY = 500 - 185 * glide;
+    const logoScale = 1.08 - 0.28 * glide;
+    const tagOp = easeOut((at - (hasCoda ? hold + 0.5 : 0.6)) / 0.8) * fade;
+    const codaOp = hasCoda ? easeOut((at - (hold + 0.9)) / 0.8) * fade : 0;
+    const lineOps = (finale.coda || []).map((ln, idx) => easeOut((at - (ln.delay ?? (hold + 1.2 + idx))) / 0.85) * fade);
+    return { mode: "finale", opacity: logoOp, logoOp, logoY, logoScale, tagOp, codaOp, lineOps };
+  }
+  for (const ph of CFG.phrases || []) {
+    if (t >= ph.t0 && t < ph.t1) {
+      const phT = t - ph.t0;
+      const span = Math.max(0.1, ph.t1 - ph.t0);
+      const op = ph.fadeIn ? easeOut(phT / ph.fadeIn) : 1.0;
+      return { mode: "phrase", text: ph.text, size: ph.size || 72, opacity: op, yPx: ph.yPx || 530, scale: 1.0 + (ph.zoom ?? 0.025) * (phT / span) };
+    }
+  }
+  return { mode: null, opacity: 0 };
+}
+
+window.__renderAt = async function(t) {
+  const shots = CFG.shots;
+  const cuts = shots.map((s) => s.t);
+  const pulse = decayPulse(t, cuts, 14.0);
+  const leak = decayPulse(t, CFG.chapterLeaks || [], 5.2);
+
+  let si = 0;
+  for (let i = 0; i < shots.length; i++) if (t >= shots[i].t) si = i;
+  const s = shots[si];
+  const nextT = si + 1 < shots.length ? shots[si + 1].t : CFG.duration;
+  const dur = Math.max(0.25, nextT - s.t);
+  const lt = t - s.t;
+
+  const fps = CFG.fps || 30;
+  const climaxStart = CFG.score?.climaxStart ?? 999;
+  const dropStart = CFG.score?.dropStart ?? 999;
+  const finaleStart = CFG.finale?.start ?? 999;
+
+  let frameIdx = 1 + lt * fps;
+  let zoom = 1.02 + 0.065 * Math.min(1, lt / dur) + (t >= climaxStart && t < dropStart ? 0.025 * pulse : 0);
+  let fade = t < (CFG.fadeIn ?? 0.85) ? easeOut(t / (CFG.fadeIn ?? 0.85)) : 1.0;
+  let exp = s.exp ?? 1.04;
+  let flareAmt = s.flareAmt ?? 0.0;
+  let horizonBloom = 0.0;
+
+  if (t >= dropStart && t < finaleStart) {
+    const dropDur = Math.max(0.5, finaleStart - dropStart);
+    exp *= (1.0 - 0.55 * Math.max(0, (lt - (dropDur - 0.45)) / 0.45));
+  }
+  if (t >= finaleStart) {
+    const ft = t - finaleStart;
+    const fDur = Math.max(1.0, CFG.duration - finaleStart);
+    frameIdx = 1 + ft * (CFG.finale?.fps ?? 16.0);
+    zoom = 1.02 + 0.08 * (ft / fDur);
+    if (CFG.finale?.horizonBloom !== false) horizonBloom = 0.35 + 0.65 * easeOut(ft / 4.5);
+    flareAmt = 0.55 * Math.exp(-ft * 0.55) + (s.flareAmt ?? 0.14);
+  }
+  const fadeOut = CFG.fadeOut ?? 2.2;
+  if (t > CFG.duration - fadeOut) fade = Math.min(fade, Math.max(0, (CFG.duration - t) / fadeOut));
+
+  const typeSpec = computeTypeSpec(t, fade);
+  if (drawTypeTexture(typeSpec)) {
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, typeTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, typeCanvas);
+  }
+
+  const img = await loadFrame(s.id, frameIdx);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, videoTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+  const fCol = s.fCol || [1.0, 0.85, 0.65];
+  const fPos = s.fPos || [0.5, 0.5];
+  gl.viewport(0, 0, 1920, 1080);
+  gl.uniform1f(U.time, t);
+  gl.uniform1f(U.zoom, zoom);
+  gl.uniform2f(U.pan, 0, 0);
+  gl.uniform1f(U.pulse, pulse);
+  gl.uniform1f(U.flareAmt, flareAmt);
+  gl.uniform2f(U.flarePos, fPos[0], fPos[1]);
+  gl.uniform3f(U.flareCol, fCol[0], fCol[1], fCol[2]);
+  gl.uniform1f(U.leak, leak);
+  gl.uniform1f(U.exposure, exp);
+  gl.uniform1f(U.sat, s.sat ?? 1.0);
+  gl.uniform1f(U.fade, fade);
+  gl.uniform1f(U.darkInk, s.darkInk ?? 0);
+  gl.uniform1f(U.horizonBloom, horizonBloom);
+  gl.uniform1f(U.textActive, typeSpec.mode ? Math.min(1, typeSpec.opacity || 0) : 0);
+  gl.uniform1f(U.textCenterY, typeSpec.mode === "finale" ? 0.50 : ((typeSpec.yPx || 530) / 1080.0));
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+};
+</script>
+</body>
+</html>
